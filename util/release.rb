@@ -131,6 +131,101 @@ module SchemaEvolutionManager
       "autocommit: Update version to %s" % version
     end
 
+    # The repository whose GitHub release at tag V carries V's assets.
+    GITHUB_REPO = "mbryzek/schema-evolution-manager" unless defined?(GITHUB_REPO)
+
+    # The checksum source a release publishes beside its tarball: one
+    # `<sha256>  <name>` line per asset, the shape `shasum -a 256 -c` reads.
+    SUMS_ASSET = "sha256sums.txt" unless defined?(SUMS_ASSET)
+
+    # The source tarball a release publishes. It unpacks to
+    # schema-evolution-manager-<version>/, the directory GitHub's own tag
+    # archive unpacks to, so `ruby ./configure.rb --prefix P && ./install.rb`
+    # inside it installs exactly what an install from the tag did.
+    def Release.tarball_name(version)
+      "schema-evolution-manager-%s.tar.gz" % version
+    end
+
+    def Release.tarball_root(version)
+      "schema-evolution-manager-%s" % version
+    end
+
+    # Every asset a release at +version+ carries, tarball first.
+    def Release.asset_names(version)
+      [Release.tarball_name(version), SUMS_ASSET]
+    end
+
+    # The asset names on a release, read from the output of
+    # `gh release view <tag> --json assets`.
+    def Release.release_asset_names(gh_view_json)
+      require 'json'
+      (JSON.parse(gh_view_json)["assets"] || []).map { |a| a["name"] }.compact
+    end
+
+    # The assets of +version+ a release holding +present+ still lacks. One
+    # already published is never uploaded again: an Inventory candidate
+    # records its bytes' checksum, and a replaced asset would no longer
+    # match it.
+    def Release.missing_assets(version, present)
+      Release.asset_names(version).reject { |n| present.include?(n) }
+    end
+
+    def Release.sums_line(name, sha256)
+      "%s  %s\n" % [sha256, name]
+    end
+
+    # Writes the source tarball of +version+ into +out_dir+ from the files
+    # +paths+ (relative to +root+, read as they are on disk), and the sums
+    # file naming it; returns both paths, tarball first.
+    #
+    # The bytes depend on the files alone: entries sorted, owned by 0:0,
+    # every timestamp +mtime+ (the released commit's time), so a rerun that
+    # rebuilds the tarball to fill a release an interrupted run left
+    # without its sums file writes the bytes already published.
+    def Release.write_assets(root, paths, version, mtime, out_dir)
+      require 'rubygems/package'
+      require 'zlib'
+      require 'digest'
+      tarball = File.join(out_dir, Release.tarball_name(version))
+      prefix = Release.tarball_root(version)
+      File.open(tarball, "wb") do |file|
+        gz = Zlib::GzipWriter.new(file, Zlib::BEST_COMPRESSION)
+        gz.mtime = mtime
+        paths.sort.each do |rel|
+          path = File.join(root, rel)
+          Preconditions.check_state(File.file?(path) && !File.symlink?(path), "%s is not a regular file" % rel)
+          mode = File.executable?(path) ? 0755 : 0644
+          Release.write_tar_entry(gz, "%s/%s" % [prefix, rel], mode, File.binread(path), mtime)
+        end
+        gz.write("\0" * 1024)
+        gz.finish
+      end
+      sums = File.join(out_dir, SUMS_ASSET)
+      File.open(sums, "w") do |out|
+        out << Release.sums_line(Release.tarball_name(version), Digest::SHA256.file(tarball).hexdigest)
+      end
+      [tarball, sums]
+    end
+
+    # One ustar entry with every header field fixed (TarWriter stamps the
+    # current time). A name past ustar's 100 bytes goes in its prefix field,
+    # split at a slash.
+    def Release.write_tar_entry(io, name, mode, data, mtime)
+      prefix = ""
+      if name.bytesize > 100
+        cut = name.rindex("/", 155)
+        Preconditions.check_state(!cut.nil?, "%s is too long for a tar entry" % name)
+        prefix, name = name[0...cut], name[(cut + 1)..-1]
+        Preconditions.check_state(name.bytesize <= 100 && prefix.bytesize <= 155, "%s/%s is too long for a tar entry" % [prefix, name])
+      end
+      header = Gem::Package::TarHeader.new(:name => name, :prefix => prefix, :mode => mode,
+                                           :size => data.bytesize, :mtime => mtime, :uid => 0, :gid => 0,
+                                           :uname => "", :gname => "", :typeflag => "0")
+      io.write(header.to_s)
+      io.write(data)
+      io.write("\0" * ((512 - (data.bytesize % 512)) % 512))
+    end
+
     def Release.sem_version_source(version)
       "# File automatically created and updated by util/create-release.rb\n" +
         "module SchemaEvolutionManager\n\n" +

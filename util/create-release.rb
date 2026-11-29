@@ -27,6 +27,14 @@
 # at V are each skipped, so a second run is harmless; a gem push that
 # fails exits 1, because a tag with no gem is not a release.
 #
+# EVERY RELEASE IS ALSO A GITHUB RELEASE at its tag carrying two assets: the
+# source tarball schema-evolution-manager-V.tar.gz and sha256sums.txt
+# naming its checksum (Release.write_assets). They are what devops'
+# Inventory installs sem-apply from, a release file and its checksum source,
+# in place of GitHub's tag archive, which publishes no checksum. They are
+# published through `gh` (ReleaseAssets.publish); a rerun uploads only the
+# assets a release still lacks and never replaces one already published.
+#
 
 load File.join(File.dirname(__FILE__), '../lib/schema-evolution-manager.rb')
 load File.join(File.dirname(__FILE__), 'release.rb')
@@ -73,6 +81,46 @@ def write_version_files(dir, version)
   File.open(version_path, "w") { |out| out << version << "\n" }
 end
 
+# The GitHub release at a tag and its two assets (see the header).
+module ReleaseAssets
+
+  # The release assets of +version+ built from the checkout's tracked files
+  # as they are on disk (so with the version files a publish run wrote),
+  # stamped with HEAD's commit time. Returns their paths, tarball first.
+  def ReleaseAssets.build(version, out_dir)
+    paths = Lib.system_or_error(["git", "ls-files", "-z"]).split("\0").reject(&:empty?)
+    mtime = Lib.system_or_error(["git", "log", "-1", "--format=%ct", "HEAD"]).strip.to_i
+    Release.write_assets(".", paths, version, mtime, out_dir)
+  end
+
+  # Publishes +assets+ on the GitHub release at tag +version+, creating the
+  # release when the tag has none and uploading only the assets an existing
+  # one lacks. True once the release carries every asset.
+  def ReleaseAssets.publish(version, assets)
+    repo = Release::GITHUB_REPO
+    view = `gh release view #{version} --repo #{repo} --json assets 2>&1`
+    if $?.success?
+      missing = Release.missing_assets(version, Release.release_asset_names(view))
+      if missing.empty?
+        puts "The GitHub release at %s already carries %s" % [version, Release.asset_names(version).join(" and ")]
+        return true
+      end
+      files = assets.select { |a| missing.include?(File.basename(a)) }
+      ok = system("gh", "release", "upload", version, *files, "--repo", repo)
+    elsif view.downcase.include?("not found")
+      ok = system("gh", "release", "create", version, *assets, "--repo", repo, "--verify-tag",
+                  "--title", version, "--notes", "schema-evolution-manager %s" % version)
+    else
+      puts "Could not read the GitHub release at %s: %s" % [version, view.strip]
+      return false
+    end
+    puts(ok ? "Published %s on the GitHub release at %s" % [assets.map { |a| File.basename(a) }.join(" and "), version] :
+           "gh could not publish the release assets of %s (exit %s)" % [version, $?.exitstatus])
+    ok
+  end
+
+end
+
 # Publishes a tag somebody else cut, from a checkout of it (see the header).
 module Publish
 
@@ -81,31 +129,39 @@ module Publish
   def Publish.run(version, apply)
     puts "HEAD is tagged %s and --version names it: publishing that tag" % version
     run_tests
-    gem_file = Publish.build_gem(version)
+    assets_dir = Dir.mktmpdir("sem-assets-")
+    gem_file, assets = Publish.build(version, assets_dir)
     if !apply
-      puts "Built %s. Need to:" % gem_file
+      puts "Built %s and %s. Need to:" % [gem_file, assets.join(", ")]
       puts "  gem push %s" % gem_file
+      puts "  publish %s on the GitHub release at tag %s" % [assets.join(" and "), version]
       puts "  commit the version bump to %s onto main" % version
       return
     end
     Publish.push_gem(version, gem_file)
+    if !ReleaseAssets.publish(version, assets)
+      puts "ERROR: tag %s has no GitHub release carrying %s. Re-run this command once gh can publish it" % [version, Release.asset_names(version).join(" and ")]
+      exit(1)
+    end
     Publish.bump_main(version)
     puts "Published %s" % version
   end
 
-  # Builds the gem for +version+ from the tag's tree, with the version
-  # files written for the build and restored after it, so the checkout is
-  # left exactly as it was found.
-  def Publish.build_gem(version)
+  # Builds the gem for +version+ from the tag's tree, and the release
+  # assets into +assets_dir+, with the version files written for the build
+  # and restored after it, so the checkout is left exactly as it was found.
+  # Returns the gem file and the asset paths.
+  def Publish.build(version, assets_dir)
     write_version_files(".", version)
     begin
       Lib.system_or_error(["gem", "build", "schema-evolution-manager.gemspec"])
+      assets = ReleaseAssets.build(version, assets_dir)
     ensure
       Lib.system_or_error(["git", "checkout", "--", *VERSION_FILES])
     end
     gem_file = "schema-evolution-manager-%s.gem" % version
     Pre.check_state(File.exist?(gem_file), "gem build wrote no %s" % gem_file)
-    gem_file
+    [gem_file, assets]
   end
 
   def Publish.push_gem(version, gem_file)
@@ -212,12 +268,14 @@ Lib.system_or_error(["git", "tag", "-a", "-m", new_version, new_version])
 
 gem_file = "schema-evolution-manager-%s.gem" % new_version
 Lib.system_or_error(["gem", "build", "schema-evolution-manager.gemspec"])
+assets = ReleaseAssets.build(new_version, Dir.mktmpdir("sem-assets-"))
 
 if !apply
   puts "Release tag[%s] created. Need to:" % new_version
   puts "  git push origin"
   puts "  git push --tags origin"
   puts "  gem push %s" % gem_file
+  puts "  publish %s on the GitHub release at tag %s" % [assets.join(" and "), new_version]
   exit(0)
 end
 
@@ -233,4 +291,10 @@ if system("gem", "push", gem_file, :in => File::NULL)
   puts "Pushed %s to RubyGems" % gem_file
 else
   puts "WARNING: gem push failed; the tag is released. Publish the gem from a checkout of %s with: gem push %s" % [new_version, gem_file]
+end
+
+# The same for the GitHub release: rerunning `--apply --version V` in a
+# checkout of tag V publishes what is missing.
+if !ReleaseAssets.publish(new_version, assets)
+  puts "WARNING: the tag is released without its GitHub release assets. Publish them from a checkout of %s with: ./util/create-release.rb --apply --version %s" % [new_version, new_version]
 end

@@ -152,6 +152,98 @@ describe SchemaEvolutionManager::Release do
 
   end
 
+  describe "release assets" do
+
+    it "names the tarball and the sums file a release carries" do
+      Release.tarball_name("0.10.18").should == "schema-evolution-manager-0.10.18.tar.gz"
+      Release.asset_names("0.10.18").should == ["schema-evolution-manager-0.10.18.tar.gz", "sha256sums.txt"]
+    end
+
+    it "reads the asset names gh release view prints" do
+      json = '{"assets":[{"name":"sha256sums.txt","size":90},{"name":"schema-evolution-manager-0.10.18.tar.gz","size":4}]}'
+      Release.release_asset_names(json).should == ["sha256sums.txt", "schema-evolution-manager-0.10.18.tar.gz"]
+      Release.release_asset_names('{"assets":[]}').should == []
+    end
+
+    it "uploads only the assets a release lacks" do
+      Release.missing_assets("0.10.18", []).should == Release.asset_names("0.10.18")
+      Release.missing_assets("0.10.18", ["schema-evolution-manager-0.10.18.tar.gz"]).should == ["sha256sums.txt"]
+      Release.missing_assets("0.10.18", Release.asset_names("0.10.18") + ["other"]).should == []
+    end
+
+    it "writes a sums line shasum -c reads" do
+      Release.sums_line("a.tar.gz", "ab" * 32).should == "%s  a.tar.gz\n" % ("ab" * 32)
+    end
+
+    describe "write_assets" do
+
+      require 'tmpdir'
+      require 'digest'
+
+      def with_tree
+        Dir.mktmpdir("sem-assets-spec-") do |dir|
+          root = File.join(dir, "root")
+          FileUtils.mkdir_p(File.join(root, "bin"))
+          File.write(File.join(root, "VERSION"), "0.10.18\n")
+          File.write(File.join(root, "bin", "sem-apply"), "#!/usr/bin/env ruby\n")
+          File.chmod(0755, File.join(root, "bin", "sem-apply"))
+          yield dir, root
+        end
+      end
+
+      it "packs the files under the version directory, executables kept executable" do
+        with_tree do |dir, root|
+          out = File.join(dir, "out1")
+          FileUtils.mkdir_p(out)
+          tarball, sums = Release.write_assets(root, ["VERSION", "bin/sem-apply"], "0.10.18", 1_700_000_000, out)
+          File.basename(tarball).should == "schema-evolution-manager-0.10.18.tar.gz"
+          listing = `tar -tvzf #{tarball}`
+          $?.success?.should be(true)
+          names = `tar -tzf #{tarball}`.split("\n")
+          names.should == ["schema-evolution-manager-0.10.18/VERSION", "schema-evolution-manager-0.10.18/bin/sem-apply"]
+          listing.lines.find { |l| l.include?("bin/sem-apply") }.should start_with("-rwxr-xr-x")
+          listing.lines.find { |l| l.include?("VERSION") }.should start_with("-rw-r--r--")
+          extracted = File.join(dir, "x")
+          FileUtils.mkdir_p(extracted)
+          system("tar", "-xzf", tarball, "-C", extracted).should be(true)
+          File.read(File.join(extracted, "schema-evolution-manager-0.10.18", "VERSION")).should == "0.10.18\n"
+          File.read(sums).should == Release.sums_line(File.basename(tarball), Digest::SHA256.file(tarball).hexdigest)
+        end
+      end
+
+      it "writes the same bytes on a rerun" do
+        with_tree do |dir, root|
+          first, second = ["out1", "out2"].map do |o|
+            out = File.join(dir, o)
+            FileUtils.mkdir_p(out)
+            Release.write_assets(root, ["bin/sem-apply", "VERSION"], "0.10.18", 1_700_000_000, out)
+          end
+          File.binread(first[0]).should == File.binread(second[0])
+          File.read(first[1]).should == File.read(second[1])
+        end
+      end
+
+      it "installs from the repository's own tarball with configure.rb and install.rb" do
+        repo = File.expand_path('../../..', __dir__)
+        paths = `git -C #{repo} ls-files -z`.split("\0").reject(&:empty?)
+        version = IO.read(File.join(repo, "VERSION")).strip
+        Dir.mktmpdir("sem-assets-install-") do |dir|
+          tarball, _ = Release.write_assets(repo, paths, version, 1_700_000_000, dir)
+          system("tar", "-xzf", tarball, "-C", dir).should be(true)
+          src = File.join(dir, Release.tarball_root(version))
+          prefix = File.join(dir, "prefix")
+          Dir.chdir(src) do
+            system("ruby", "./configure.rb", "--prefix", prefix, :out => File::NULL).should be(true)
+            system("./install.rb", :out => File::NULL).should be(true)
+          end
+          `#{File.join(prefix, "bin", "sem-apply")} --version`.should include(version)
+        end
+      end
+
+    end
+
+  end
+
   describe "bump_subject" do
 
     # devops' Publish_recovery.declares_released_version and platform's
